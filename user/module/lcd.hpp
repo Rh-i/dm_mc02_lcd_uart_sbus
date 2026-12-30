@@ -17,8 +17,8 @@
  *
  *       // board_cfg.cpp 全局实例化
  *       Lcd lcd;
- *       // board_init() 中 MX_SPI1_Init() 之后（复位、背光、寄存器配置）
- *       ICBSP_CHECK(lcd.init() == Status::OK);
+ *       // 在任务上下文（调度器启动后）调用；此时 HAL_GetTick 才走，HAL_SPI_Transmit 的超时有效
+ *       if (lcd.init() != Status::OK) { ... }  // 处理失败
  *
  * @note 使用示例：
  *
@@ -114,7 +114,9 @@ public:
   /**
    * @brief LCD 初始化（复位、背光、寄存器配置）
    * @return OK=初始化完成；NOT_INIT=hspi1 还没初始化（MX_SPI1_Init() 没跑）；其他=SPI 传输失败
-   * @note 应在 board_init() 里调用（CubeMX 的 MX_SPI1_Init() 在 osKernelStart() 之前已经跑过）。
+   * @note 应在调度器启动后的任务里调用（不要在 board_init() 里调用：调度器启动前 BASEPRI 会挡住
+   *       HAL 时基中断，HAL_GetTick() 不递增，HAL_SPI_Transmit 的 100 ms 超时不会生效）。
+   *       可重复调用；失败时 _inited 保持 false。
    */
   Status init();
 
@@ -209,24 +211,25 @@ public:
 
   /**
    * @brief 显示带符号浮点数（负数带 '-'，正数前导空格对齐）
-   * @param x 首字符左上角 x 坐标
+   * @param x 首字符左上角 x 坐标（符号位列）
    * @param y 首字符左上角 y 坐标
-   * @param num 要显示的浮点数
-   * @param len 整数部分显示位数（不足补空格）
-   * @param decimal 小数位数
+   * @param num 要显示的浮点数（|num| < 2.1e9 / 10^decimal，超出或 NaN / inf 不绘制）
+   * @param len 整数部分显示位数（1~9，不足补空格；整数部分超出时只显示低 len 位）
+   * @param decimal 小数位数（0~9）
    * @param fc 前景色（RGB565）
    * @param bc 背景色（RGB565）
    * @param sizey 字高，仅支持 12 / 16 / 24 / 32
+   * @note 显示宽度 = 符号位 + len 位整数 + '.' + decimal 位小数；先填 bc 清掉旧值再绘制。
    */
   void show_float_num(uint16_t x, uint16_t y, float num, uint8_t len, uint8_t decimal, Color fc, Color bc, uint8_t sizey);
 
   /**
-   * @brief 显示非负浮点数（无符号位，右移一位对齐）
-   * @param x 首字符左上角 x 坐标
+   * @brief 显示非负浮点数（无符号位，保留符号列空白，与 show_float_num 右移一位对齐）
+   * @param x 首字符左上角 x 坐标（符号位列，保持空白）
    * @param y 首字符左上角 y 坐标
-   * @param num 要显示的浮点数（应 >= 0）
-   * @param len 整数部分显示位数（不足补空格）
-   * @param decimal 小数位数
+   * @param num 要显示的浮点数（应 >= 0；负数按绝对值显示）
+   * @param len 整数部分显示位数（1~9，不足补空格）
+   * @param decimal 小数位数（0~9）
    * @param fc 前景色（RGB565）
    * @param bc 背景色（RGB565）
    * @param sizey 字高，仅支持 12 / 16 / 24 / 32
@@ -267,6 +270,9 @@ private:
 
   /** @brief 设置显示区域地址范围（根据屏幕方向） */
   void address_set(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2);
+
+  /** @brief show_float_num / show_float_num1 的公共实现（show_sign = false 时保留符号列空白） */
+  void show_fixed(uint16_t x, uint16_t y, float num, uint8_t len, uint8_t decimal, Color fc, Color bc, uint8_t sizey, bool show_sign);
 
   /** @brief 求幂 */
   static uint32_t mypow(uint8_t m, uint8_t n);

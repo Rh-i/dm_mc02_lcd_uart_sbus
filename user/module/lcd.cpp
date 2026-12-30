@@ -415,67 +415,90 @@ void Lcd::show_hex_num(uint16_t x, uint16_t y, uint16_t num, uint8_t len, Color 
  */
 void Lcd::show_float_num(uint16_t x, uint16_t y, float num, uint8_t len, uint8_t decimal, Color fc, Color bc, uint8_t sizey)
 {
-  int16_t num_int;
-  uint8_t t, temp, sizex;
-  sizex   = static_cast<uint8_t>(sizey / 2U);
-  num_int = static_cast<int16_t>(num * static_cast<float>(mypow(10, decimal)));
-
-  if (num < 0)
-  {
-    show_char(x, y, '-', fc, bc, sizey, 0);
-    num_int = static_cast<int16_t>(-num_int);
-    x       = static_cast<uint16_t>(x + sizex);
-    len++;
-  }
-  else
-  {
-    show_char(x, y, ' ', fc, bc, sizey, 0);
-    x = static_cast<uint16_t>(x + sizex);
-    len++;
-  }
-
-  // 在更新数字时刷新显示的位置
-  fill(x, y, static_cast<uint16_t>(x + len * sizex + decimal + 1U), static_cast<uint16_t>(y + sizey + 1U), bc);
-
-  for (t = 0; t < len; t++)
-  {
-    if (t == (len - decimal))
-    {
-      show_char(static_cast<uint16_t>(x + (len - decimal) * sizex), y, '.', fc, bc, sizey, 0);
-      t++;
-      len += 1;
-    }
-    temp = static_cast<uint8_t>(((num_int / mypow(10, static_cast<uint8_t>(len - t - 1U))) % 10) + '0');
-    show_char(static_cast<uint16_t>(x + t * sizex), y, temp, fc, bc, sizey, 0);
-  }
+  show_fixed(x, y, num, len, decimal, fc, bc, sizey, true);
 }
 
 /**
- * @brief 显示正浮点数
+ * @brief 显示正浮点数（保留符号列空白，右移一位与 show_float_num 对齐）
  */
 void Lcd::show_float_num1(uint16_t x, uint16_t y, float num, uint8_t len, uint8_t decimal, Color fc, Color bc, uint8_t sizey)
 {
-  int16_t num_int;
-  uint8_t t, temp, sizex;
-  sizex   = static_cast<uint8_t>(sizey / 2U);
-  num_int = static_cast<int16_t>(num * static_cast<float>(mypow(10, decimal)));
+  show_fixed(x, y, num, len, decimal, fc, bc, sizey, false);
+}
 
-  x   = static_cast<uint16_t>(x + sizex);
-  len++;
-
-  // 在更新数字时刷新显示的位置
-  fill(x, y, static_cast<uint16_t>(x + len * sizex + decimal + 1U), static_cast<uint16_t>(y + sizey + 1U), bc);
-
-  for (t = 0; t < len; t++)
+/**
+ * @brief show_float_num / show_float_num1 的公共实现
+ *
+ * @note 先按字段宽度填 bc 清旧值，再逐字符画：符号位（可选）+ len 位整数（前导空格）+ '.' + decimal 位小数。
+ *       放大值用 int64 计算并四舍五入，避免旧驱动 int16 溢出；整数部分超出 len 位时只显示低 len 位。
+ */
+void Lcd::show_fixed(uint16_t x, uint16_t y, float num, uint8_t len, uint8_t decimal, Color fc, Color bc, uint8_t sizey, bool show_sign)
+{
+  if (sizey != 12U && sizey != 16U && sizey != 24U && sizey != 32U)
   {
-    if (t == (len - decimal))
+    return;
+  }
+  if (len < 1U || len > 9U || decimal > 9U)
+  {
+    return;
+  }
+
+  const double scale  = static_cast<double>(mypow(10U, decimal));
+  const double scaled = static_cast<double>(num) * scale;
+  if (!(scaled > -2147483648.0 && scaled < 2147483648.0)) // NaN / inf / 超出可显示范围
+  {
+    return;
+  }
+  const int64_t value    = static_cast<int64_t>((scaled >= 0.0) ? (scaled + 0.5) : (scaled - 0.5));
+  const bool    negative = value < 0;
+  const uint64_t abs_val = negative ? static_cast<uint64_t>(-value) : static_cast<uint64_t>(value);
+
+  const uint32_t scale_u = mypow(10U, decimal);
+  uint32_t       int_part = static_cast<uint32_t>(abs_val / scale_u);
+  const uint32_t frac_part = static_cast<uint32_t>(abs_val % scale_u);
+  if (int_part >= mypow(10U, len))
+  {
+    int_part %= mypow(10U, len); // 超出 len 位只显示低 len 位（兼容旧驱动截断行为）
+  }
+
+  const uint8_t sizex      = static_cast<uint8_t>(sizey / 2U);
+  const uint8_t total_cols = static_cast<uint8_t>(len + decimal + 2U); // 符号位 + 整数位 + '.' + 小数位
+
+  // 清掉整个字段（含符号列）
+  fill(x, y, static_cast<uint16_t>(x + static_cast<uint16_t>(total_cols) * sizex + 1U),
+       static_cast<uint16_t>(y + sizey + 1U), bc);
+
+  if (show_sign)
+  {
+    show_char(x, y, negative ? '-' : ' ', fc, bc, sizey, 0U);
+  }
+
+  // 整数部分：len 位，前导补空格；全部为 0 时至少显示一个 '0'
+  bool started = false;
+  for (uint8_t i = 0U; i < len; ++i)
+  {
+    const uint32_t div   = mypow(10U, static_cast<uint8_t>(len - 1U - i));
+    const uint8_t  digit = static_cast<uint8_t>((int_part / div) % 10U);
+    const uint16_t cx    = static_cast<uint16_t>(x + static_cast<uint16_t>(1U + i) * sizex);
+    if (digit != 0U || started || i == static_cast<uint8_t>(len - 1U))
     {
-      show_char(static_cast<uint16_t>(x + (len - decimal) * sizex), y, '.', fc, bc, sizey, 0);
-      t++;
-      len += 1;
+      started = true;
+      show_char(cx, y, static_cast<uint8_t>('0' + digit), fc, bc, sizey, 0U);
     }
-    temp = static_cast<uint8_t>(((num_int / mypow(10, static_cast<uint8_t>(len - t - 1U))) % 10) + '0');
-    show_char(static_cast<uint16_t>(x + t * sizex), y, temp, fc, bc, sizey, 0);
+    else
+    {
+      show_char(cx, y, ' ', fc, bc, sizey, 0U);
+    }
+  }
+
+  // 小数点与小数部分
+  show_char(static_cast<uint16_t>(x + static_cast<uint16_t>(1U + len) * sizex), y, '.', fc, bc, sizey, 0U);
+  for (uint8_t j = 0U; j < decimal; ++j)
+  {
+    const uint32_t div   = mypow(10U, static_cast<uint8_t>(decimal - 1U - j));
+    const uint8_t  digit = static_cast<uint8_t>((frac_part / div) % 10U);
+    show_char(static_cast<uint16_t>(x + static_cast<uint16_t>(2U + len + j) * sizex), y,
+              static_cast<uint8_t>('0' + digit), fc, bc, sizey, 0U);
   }
 }
 
@@ -531,11 +554,11 @@ Status Lcd::init()
   HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_SET);
   HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
 
-  // 复位：低 10 ms → 高 10 ms；打开背光
+  // 复位：低 10 ms → 高 120 ms（ST7789 要求复位释放后约 120 ms 再发 Sleep Out）；打开背光
   HAL_GPIO_WritePin(LCD_RES_GPIO_Port, LCD_RES_Pin, GPIO_PIN_RESET);
   bsp_dwt.delay_ms(10.0);
   HAL_GPIO_WritePin(LCD_RES_GPIO_Port, LCD_RES_Pin, GPIO_PIN_SET);
-  bsp_dwt.delay_ms(10.0);
+  bsp_dwt.delay_ms(120.0);
   HAL_GPIO_WritePin(LCD_BLK_GPIO_Port, LCD_BLK_Pin, GPIO_PIN_SET);
   bsp_dwt.delay_ms(10.0);
 

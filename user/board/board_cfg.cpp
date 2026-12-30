@@ -87,8 +87,8 @@ void board_init(void)
 
   // ③ 手写的设备（不由 integrate.py 生成的）写在这里，生成区之外：包装上面已 init 的外设。蜂鸣器只是包了一个 PWM 通道，没有额外 init()。
   //
-  //    LCD：复位、背光、ST7789 寄存器配置；SPI1 由 CubeMX 的 MX_SPI1_Init() 配成 TX-only，这里直接使用。
-  ICBSP_CHECK(lcd.init() == Status::OK);
+  //    LCD 不在这里 init()：board_init() 跑在调度器启动前，system_init() 建任务后 BASEPRI 会挡住
+  //    HAL 时基中断，HAL_SPI_Transmit 的超时会失效；改由 lcd_test_task 在调度器启动后调用 lcd.init()。
   //
   //    例如（示例，按实际设备打开）：
   //      ICBSP_CHECK(chassis_lf.init() == Status::OK);   // DjiMotor<DjiMotorType::M3508, ...>（CAN）

@@ -65,9 +65,11 @@ void lcd_test_task(void *argument)
   (void)argument;
   sys_state.wait_running();
 
-  if (!lcd.is_initialized())
+  // 在任务上下文里 init：调度器已启动，HAL_SPI_Transmit 的超时依赖 HAL_GetTick 才有效
+  const Status st = lcd.init();
+  if (st != Status::OK)
   {
-    (void)print_uart("[lcd] not initialized\r\n");
+    (void)print_uart("[lcd] init failed: %d\r\n", static_cast<int>(st));
     vTaskDelete(NULL);
     return;
   }
