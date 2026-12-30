@@ -1,0 +1,264 @@
+{
+  "peripherals": {
+    "FDCAN1": {
+      "kind": "can",
+      "enabled": true,
+      "params": {
+        "rx_depth": 16,
+        "tx_depth": 16
+      }
+    },
+    "FDCAN2": {
+      "kind": "can",
+      "enabled": true,
+      "params": {
+        "rx_depth": 16,
+        "tx_depth": 16
+      }
+    },
+    "FDCAN3": {
+      "kind": "can",
+      "enabled": true,
+      "params": {
+        "rx_depth": 16,
+        "tx_depth": 16
+      }
+    },
+    "UART4": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "dma",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 115200
+      }
+    },
+    "UART5": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "it",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 100000
+      }
+    },
+    "UART7": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "dma",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 921600
+      }
+    },
+    "UART8": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "dma",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 115200
+      }
+    },
+    "UART9": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "dma",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 115200
+      }
+    },
+    "USART1": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "dma",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 115200
+      }
+    },
+    "USART2": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "it",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 115200
+      }
+    },
+    "USART3": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "dma",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 115200
+      }
+    },
+    "USART10": {
+      "kind": "uart",
+      "enabled": true,
+      "params": {
+        "mode": "dma",
+        "dir": "TxRx",
+        "rx_size": 128,
+        "tx_size": 128,
+        "baudrate": 921600
+      }
+    },
+    "SPI1": {
+      "kind": "spi",
+      "enabled": false,
+      "params": {
+        "use_dma": false,
+        "dma_threshold": 16
+      }
+    },
+    "SPI2": {
+      "kind": "spi",
+      "enabled": true,
+      "params": {
+        "use_dma": false,
+        "dma_threshold": 16
+      }
+    },
+    "TIM1_CH1": {
+      "kind": "pwm",
+      "enabled": true,
+      "params": {
+        "timer_clk_hz": 275000000,
+        "prescaler": 24,
+        "period": 10000
+      }
+    },
+    "TIM1_CH3": {
+      "kind": "pwm",
+      "enabled": true,
+      "params": {
+        "timer_clk_hz": 275000000,
+        "prescaler": 24,
+        "period": 10000
+      }
+    },
+    "TIM2_CH1": {
+      "kind": "pwm",
+      "enabled": true,
+      "params": {
+        "timer_clk_hz": 275000000,
+        "prescaler": 24,
+        "period": 10000
+      }
+    },
+    "TIM2_CH3": {
+      "kind": "pwm",
+      "enabled": true,
+      "params": {
+        "timer_clk_hz": 275000000,
+        "prescaler": 24,
+        "period": 10000
+      }
+    },
+    "TIM3_CH4": {
+      "kind": "pwm",
+      "enabled": false,
+      "params": {
+        "timer_clk_hz": 275000000,
+        "prescaler": 23,
+        "period": 9999
+      }
+    },
+    "TIM12_CH2": {
+      "kind": "pwm",
+      "enabled": true,
+      "params": {
+        "timer_clk_hz": 275000000,
+        "prescaler": 23,
+        "period": 1999
+      }
+    },
+    "GYRO_ACC_INT": {
+      "kind": "gpio_exti",
+      "enabled": false,
+      "params": {}
+    },
+    "GYRO_GYRO_INT": {
+      "kind": "gpio_exti",
+      "enabled": false,
+      "params": {}
+    },
+    "KEY": {
+      "kind": "gpio_exti",
+      "enabled": true,
+      "params": {}
+    }
+  },
+  "devices": [
+    {
+      "type": "r9ds",
+      "name": "r9ds",
+      "needs": {
+        "bus": "UART5"
+      },
+      "params": {}
+    },
+    {
+      "type": "key",
+      "name": "key",
+      "needs": {
+        "exti": "KEY"
+      },
+      "params": {
+        "active_low": true,
+        "debounce_ms": 15,
+        "long_press_ms": 1000
+      }
+    },
+    {
+      "type": "buzzer",
+      "name": "buzzer",
+      "needs": {
+        "pwm": "TIM12_CH2"
+      },
+      "params": {}
+    }
+  ],
+  "switches": {
+    "ICBSP_SYS_TASK_ENABLE": 1,
+    "ICBSP_CAN_RX_ENABLE": 1,
+    "ICBSP_CAN_TX_ENABLE": 1,
+    "ICBSP_UART_PATROL_ENABLE": 1
+  },
+  "debug_uart": "USART1",
+  "external_flash": {
+    "enabled": false,
+    "layout": "QSPI_RAM",
+    "chip": null,
+    "prescaler": 2
+  },
+  "optimization": {
+    "enabled": false,
+    "Debug": "-O0",
+    "RelWithDebInfo": "-O2",
+    "Release": "-Os",
+    "vendor_os": false
+  },
+  "gitignore": true,
+  "flash_scripts": true
+}

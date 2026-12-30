@@ -1,0 +1,607 @@
+#include "module/lcd.hpp"
+
+#include "module/lcd_font.hpp" // 字库数据（namespace lcd_font）
+#include "main.h"            // LCD_* 引脚宏
+#include "spi.h"             // hspi1（LCD 挂在 SPI1：PB3 SCK / PD7 MOSI / PE15 CS）
+#include "bsp/bsp_dwt.hpp"   // 复位 / Sleep Out 延时（ICBSP 的计时基准）
+
+/* ==================== 编译期配置 ==================== */
+
+///< 0/1 = 竖屏，2/3 = 横屏（文件内静态配置；LCD 无构造参数，屏幕方向如需运行时切换可改 Config 传入）
+static constexpr int k_use_horizontal = 1;
+
+///< HAL_SPI_Transmit 超时（ms）：SPI1 34.375 MHz 下 1 KB 约 0.24 ms，100 ms 足够
+static constexpr uint32_t k_spi_timeout_ms = 100U;
+
+
+/* ==================== 底层读写 ==================== */
+
+/**
+ * @brief 发送一个命令及其参数（一次片选内完成：命令阶段 DC=0，参数阶段 DC=1）
+ *
+ * @note SPI1 在 CubeMX 里是 2LINES_TXONLY，BspSpi 的传输接口只支持全双工，
+ *       所以这里直接调 HAL_SPI_Transmit（与旧驱动一致）。
+ */
+Status Lcd::write_command_params(uint8_t cmd, const uint8_t *params, size_t len)
+{
+  if (hspi1.Instance == nullptr)
+  {
+    return Status::NOT_INIT;
+  }
+
+  HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_RESET);
+  HAL_StatusTypeDef hs = HAL_SPI_Transmit(&hspi1, &cmd, 1U, k_spi_timeout_ms);
+  if (hs == HAL_OK && params != nullptr && len > 0U)
+  {
+    HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
+    hs = HAL_SPI_Transmit(&hspi1, params, static_cast<uint16_t>(len), k_spi_timeout_ms);
+  }
+  HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_SET);
+  if (hs == HAL_OK)
+  {
+    return Status::OK;
+  }
+  return (hs == HAL_TIMEOUT) ? Status::TIMEOUT : Status::IO_ERROR;
+}
+
+/**
+ * @brief 发送一段像素 / 数据（DC=1；一次片选内完成）
+ */
+Status Lcd::write_data(const uint8_t *data, size_t len)
+{
+  if (data == nullptr || len == 0U)
+  {
+    return Status::BAD_ARG;
+  }
+  if (hspi1.Instance == nullptr)
+  {
+    return Status::NOT_INIT;
+  }
+
+  HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
+  const HAL_StatusTypeDef hs = HAL_SPI_Transmit(&hspi1, data, static_cast<uint16_t>(len), k_spi_timeout_ms);
+  HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_SET);
+  if (hs == HAL_OK)
+  {
+    return Status::OK;
+  }
+  return (hs == HAL_TIMEOUT) ? Status::TIMEOUT : Status::IO_ERROR;
+}
+
+/**
+ * @brief 设置显示区域地址范围（根据屏幕方向）
+ */
+void Lcd::address_set(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2)
+{
+  uint8_t params[4];
+  if (k_use_horizontal == 0 || k_use_horizontal == 1)
+  {
+    params[0] = static_cast<uint8_t>(x1 >> 8);
+    params[1] = static_cast<uint8_t>(x1 & 0xFFU);
+    params[2] = static_cast<uint8_t>(x2 >> 8);
+    params[3] = static_cast<uint8_t>(x2 & 0xFFU);
+    (void)write_command_params(0x2A, params, 4U); // 列地址设置
+
+    const uint16_t ya = static_cast<uint16_t>(y1 + 20U);
+    const uint16_t yb = static_cast<uint16_t>(y2 + 20U);
+    params[0] = static_cast<uint8_t>(ya >> 8);
+    params[1] = static_cast<uint8_t>(ya & 0xFFU);
+    params[2] = static_cast<uint8_t>(yb >> 8);
+    params[3] = static_cast<uint8_t>(yb & 0xFFU);
+    (void)write_command_params(0x2B, params, 4U); // 行地址设置
+  }
+  else
+  {
+    const uint16_t xa = static_cast<uint16_t>(x1 + 20U);
+    const uint16_t xb = static_cast<uint16_t>(x2 + 20U);
+    params[0] = static_cast<uint8_t>(xa >> 8);
+    params[1] = static_cast<uint8_t>(xa & 0xFFU);
+    params[2] = static_cast<uint8_t>(xb >> 8);
+    params[3] = static_cast<uint8_t>(xb & 0xFFU);
+    (void)write_command_params(0x2A, params, 4U); // 列地址设置
+
+    params[0] = static_cast<uint8_t>(y1 >> 8);
+    params[1] = static_cast<uint8_t>(y1 & 0xFFU);
+    params[2] = static_cast<uint8_t>(y2 >> 8);
+    params[3] = static_cast<uint8_t>(y2 & 0xFFU);
+    (void)write_command_params(0x2B, params, 4U); // 行地址设置
+  }
+  (void)write_command_params(0x2C, nullptr, 0U); // 储存器写
+}
+
+
+/* ==================== 绘图 ==================== */
+
+/**
+ * @brief 指定区域填充颜色（[x0, x1) × [y0, y1)）
+ */
+void Lcd::fill(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, Color color)
+{
+  if (x1 > WIDTH)
+  {
+    x1 = WIDTH;
+  }
+  if (y1 > HEIGHT)
+  {
+    y1 = HEIGHT;
+  }
+  if (x0 >= x1 || y0 >= y1)
+  {
+    return;
+  }
+
+  address_set(x0, y0, static_cast<uint16_t>(x1 - 1U), static_cast<uint16_t>(y1 - 1U)); // 设置显示范围
+
+  const uint16_t c  = static_cast<uint16_t>(color);
+  const uint8_t  hi = static_cast<uint8_t>(c >> 8);
+  const uint8_t  lo = static_cast<uint8_t>(c & 0xFFU);
+  size_t         used = 0U;
+  for (uint16_t y = y0; y < y1; ++y)
+  {
+    for (uint16_t x = x0; x < x1; ++x)
+    {
+      _buf[used++] = hi;
+      _buf[used++] = lo;
+      if (used >= BUF_SIZE)
+      {
+        (void)write_data(_buf, used);
+        used = 0U;
+      }
+    }
+  }
+  if (used > 0U)
+  {
+    (void)write_data(_buf, used);
+  }
+}
+
+/**
+ * @brief 画点
+ */
+void Lcd::draw_point(uint16_t x, uint16_t y, Color color)
+{
+  if (x >= WIDTH || y >= HEIGHT)
+  {
+    return;
+  }
+  address_set(x, y, x, y); // 设置光标位置
+  const uint16_t c = static_cast<uint16_t>(color);
+  const uint8_t  px[2] = {static_cast<uint8_t>(c >> 8), static_cast<uint8_t>(c & 0xFFU)};
+  (void)write_data(px, 2U);
+}
+
+/**
+ * @brief 画线（Bresenham）
+ */
+void Lcd::draw_line(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, Color color)
+{
+  uint16_t t;
+  int      xerr = 0, yerr = 0, delta_x, delta_y, distance;
+  int      incx, incy, uRow, uCol;
+
+  delta_x = x2 - x1; // 计算坐标增量
+  delta_y = y2 - y1;
+  uRow    = x1; // 画线起点坐标
+  uCol    = y1;
+  if (delta_x > 0)
+    incx = 1; // 设置单步方向
+  else if (delta_x == 0)
+    incx = 0; // 垂直线
+  else
+  {
+    incx    = -1;
+    delta_x = -delta_x;
+  }
+  if (delta_y > 0)
+    incy = 1;
+  else if (delta_y == 0)
+    incy = 0; // 水平线
+  else
+  {
+    incy    = -1;
+    delta_y = -delta_y;
+  }
+  if (delta_x > delta_y)
+    distance = delta_x; // 选取基本增量坐标轴
+  else
+    distance = delta_y;
+  for (t = 0; t < distance + 1; t++)
+  {
+    draw_point(static_cast<uint16_t>(uRow), static_cast<uint16_t>(uCol), color); // 画点
+    xerr += delta_x;
+    yerr += delta_y;
+    if (xerr > distance)
+    {
+      xerr -= distance;
+      uRow += incx;
+    }
+    if (yerr > distance)
+    {
+      yerr -= distance;
+      uCol += incy;
+    }
+  }
+}
+
+/**
+ * @brief 画矩形（四条边）
+ */
+void Lcd::draw_rectangle(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, Color color)
+{
+  draw_line(x1, y1, x2, y1, color);
+  draw_line(x1, y1, x1, y2, color);
+  draw_line(x1, y2, x2, y2, color);
+  draw_line(x2, y1, x2, y2, color);
+}
+
+/**
+ * @brief 画圆（中点画圆法）
+ */
+void Lcd::draw_circle(uint16_t x0, uint16_t y0, uint8_t r, Color color)
+{
+  int a = 0, b = r;
+  while (a <= b)
+  {
+    draw_point(static_cast<uint16_t>(x0 - b), static_cast<uint16_t>(y0 - a), color);
+    draw_point(static_cast<uint16_t>(x0 + b), static_cast<uint16_t>(y0 - a), color);
+    draw_point(static_cast<uint16_t>(x0 - a), static_cast<uint16_t>(y0 + b), color);
+    draw_point(static_cast<uint16_t>(x0 - a), static_cast<uint16_t>(y0 - b), color);
+    draw_point(static_cast<uint16_t>(x0 + b), static_cast<uint16_t>(y0 + a), color);
+    draw_point(static_cast<uint16_t>(x0 + a), static_cast<uint16_t>(y0 - b), color);
+    draw_point(static_cast<uint16_t>(x0 + a), static_cast<uint16_t>(y0 + b), color);
+    draw_point(static_cast<uint16_t>(x0 - b), static_cast<uint16_t>(y0 + a), color);
+    a++;
+    if ((a * a + b * b) > (r * r)) // 判断要画的点是否过远
+    {
+      b--;
+    }
+  }
+}
+
+
+/* ==================== 字符与字符串 ==================== */
+
+/**
+ * @brief 显示单个字符
+ */
+void Lcd::show_char(uint16_t x, uint16_t y, uint8_t num, Color fc, Color bc, uint8_t sizey, uint8_t mode)
+{
+  if (sizey != 12U && sizey != 16U && sizey != 24U && sizey != 32U)
+  {
+    return;
+  }
+  if (num < ' ' || num > '~') // 字库只有 ASCII 32~126
+  {
+    return;
+  }
+
+  const uint8_t sizex         = static_cast<uint8_t>(sizey / 2U);
+  const uint8_t bytes_per_row = static_cast<uint8_t>((sizex + 7U) / 8U);
+  const uint8_t idx           = static_cast<uint8_t>(num - ' ');
+
+  const uint8_t *font = nullptr;
+  if (sizey == 12U)
+  {
+    font = &lcd_font::ascii_1206[idx][0]; // 6x12 字体
+  }
+  else if (sizey == 16U)
+  {
+    font = &lcd_font::ascii_1608[idx][0]; // 8x16 字体
+  }
+  else if (sizey == 24U)
+  {
+    font = &lcd_font::ascii_2412[idx][0]; // 12x24 字体
+  }
+  else
+  {
+    font = &lcd_font::ascii_3216[idx][0]; // 16x32 字体
+  }
+
+  address_set(x, y, static_cast<uint16_t>(x + sizex - 1U), static_cast<uint16_t>(y + sizey - 1U)); // 设置光标位置
+  if (mode == 0U) // 非叠加模式：整块字符一次写出去
+  {
+    size_t used = 0U;
+    for (uint8_t r = 0U; r < sizey; ++r)
+    {
+      for (uint8_t c = 0U; c < sizex; ++c)
+      {
+        const bool     on    = ((font[r * bytes_per_row + (c / 8U)] >> (c % 8U)) & 0x01U) != 0U;
+        const uint16_t color = static_cast<uint16_t>(on ? fc : bc);
+        _buf[used++]         = static_cast<uint8_t>(color >> 8);
+        _buf[used++]         = static_cast<uint8_t>(color & 0xFFU);
+      }
+    }
+    (void)write_data(_buf, used);
+  }
+  else // 叠加模式：只画前景点，保留原背景
+  {
+    for (uint8_t r = 0U; r < sizey; ++r)
+    {
+      for (uint8_t c = 0U; c < sizex; ++c)
+      {
+        if (((font[r * bytes_per_row + (c / 8U)] >> (c % 8U)) & 0x01U) != 0U)
+        {
+          draw_point(static_cast<uint16_t>(x + c), static_cast<uint16_t>(y + r), fc);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * @brief 显示字符串
+ */
+void Lcd::show_string(uint16_t x, uint16_t y, const char *s, Color fc, Color bc, uint8_t sizey, uint8_t mode)
+{
+  if (s == nullptr)
+  {
+    return;
+  }
+  while (*s != '\0')
+  {
+    show_char(x, y, static_cast<uint8_t>(*s), fc, bc, sizey, mode);
+    x = static_cast<uint16_t>(x + sizey / 2U);
+    s++;
+  }
+}
+
+/**
+ * @brief 求幂
+ */
+uint32_t Lcd::mypow(uint8_t m, uint8_t n)
+{
+  uint32_t result = 1;
+  while (n--)
+    result *= m;
+  return result;
+}
+
+/**
+ * @brief 显示整数
+ */
+void Lcd::show_int_num(uint16_t x, uint16_t y, uint16_t num, uint8_t len, Color fc, Color bc, uint8_t sizey)
+{
+  uint8_t t, temp;
+  uint8_t enshow = 0;
+  uint8_t sizex  = static_cast<uint8_t>(sizey / 2U);
+  for (t = 0; t < len; t++)
+  {
+    temp = static_cast<uint8_t>((num / mypow(10, static_cast<uint8_t>(len - t - 1U))) % 10U);
+    if (enshow == 0 && t < (len - 1))
+    {
+      if (temp == 0)
+      {
+        show_char(static_cast<uint16_t>(x + t * sizex), y, ' ', fc, bc, sizey, 0);
+        continue;
+      }
+      else
+        enshow = 1;
+    }
+    show_char(static_cast<uint16_t>(x + t * sizex), y, static_cast<uint8_t>(temp + 48U), fc, bc, sizey, 0);
+  }
+}
+
+/**
+ * @brief 显示十六进制数字
+ */
+void Lcd::show_hex_num(uint16_t x, uint16_t y, uint16_t num, uint8_t len, Color fc, Color bc, uint8_t sizey)
+{
+  uint8_t    t, temp;
+  uint8_t    enshow      = 0;
+  uint8_t    sizex       = static_cast<uint8_t>(sizey / 2U);
+  const char hex_chars[] = "0123456789ABCDEF";
+  for (t = 0; t < len; t++)
+  {
+    temp = static_cast<uint8_t>((num / mypow(16, static_cast<uint8_t>(len - t - 1U))) % 16U);
+    if (enshow == 0 && t < (len - 1))
+    {
+      if (temp == 0)
+      {
+        show_char(static_cast<uint16_t>(x + t * sizex), y, ' ', fc, bc, sizey, 0);
+        continue;
+      }
+      else
+        enshow = 1;
+    }
+    show_char(static_cast<uint16_t>(x + t * sizex), y, static_cast<uint8_t>(hex_chars[temp]), fc, bc, sizey, 0);
+  }
+}
+
+/**
+ * @brief 显示带符号浮点数
+ */
+void Lcd::show_float_num(uint16_t x, uint16_t y, float num, uint8_t len, uint8_t decimal, Color fc, Color bc, uint8_t sizey)
+{
+  int16_t num_int;
+  uint8_t t, temp, sizex;
+  sizex   = static_cast<uint8_t>(sizey / 2U);
+  num_int = static_cast<int16_t>(num * static_cast<float>(mypow(10, decimal)));
+
+  if (num < 0)
+  {
+    show_char(x, y, '-', fc, bc, sizey, 0);
+    num_int = static_cast<int16_t>(-num_int);
+    x       = static_cast<uint16_t>(x + sizex);
+    len++;
+  }
+  else
+  {
+    show_char(x, y, ' ', fc, bc, sizey, 0);
+    x = static_cast<uint16_t>(x + sizex);
+    len++;
+  }
+
+  // 在更新数字时刷新显示的位置
+  fill(x, y, static_cast<uint16_t>(x + len * sizex + decimal + 1U), static_cast<uint16_t>(y + sizey + 1U), bc);
+
+  for (t = 0; t < len; t++)
+  {
+    if (t == (len - decimal))
+    {
+      show_char(static_cast<uint16_t>(x + (len - decimal) * sizex), y, '.', fc, bc, sizey, 0);
+      t++;
+      len += 1;
+    }
+    temp = static_cast<uint8_t>(((num_int / mypow(10, static_cast<uint8_t>(len - t - 1U))) % 10) + '0');
+    show_char(static_cast<uint16_t>(x + t * sizex), y, temp, fc, bc, sizey, 0);
+  }
+}
+
+/**
+ * @brief 显示正浮点数
+ */
+void Lcd::show_float_num1(uint16_t x, uint16_t y, float num, uint8_t len, uint8_t decimal, Color fc, Color bc, uint8_t sizey)
+{
+  int16_t num_int;
+  uint8_t t, temp, sizex;
+  sizex   = static_cast<uint8_t>(sizey / 2U);
+  num_int = static_cast<int16_t>(num * static_cast<float>(mypow(10, decimal)));
+
+  x   = static_cast<uint16_t>(x + sizex);
+  len++;
+
+  // 在更新数字时刷新显示的位置
+  fill(x, y, static_cast<uint16_t>(x + len * sizex + decimal + 1U), static_cast<uint16_t>(y + sizey + 1U), bc);
+
+  for (t = 0; t < len; t++)
+  {
+    if (t == (len - decimal))
+    {
+      show_char(static_cast<uint16_t>(x + (len - decimal) * sizex), y, '.', fc, bc, sizey, 0);
+      t++;
+      len += 1;
+    }
+    temp = static_cast<uint8_t>(((num_int / mypow(10, static_cast<uint8_t>(len - t - 1U))) % 10) + '0');
+    show_char(static_cast<uint16_t>(x + t * sizex), y, temp, fc, bc, sizey, 0);
+  }
+}
+
+/**
+ * @brief 显示图片
+ */
+void Lcd::show_picture(uint16_t x, uint16_t y, uint16_t length, uint16_t width, const uint8_t pic[])
+{
+  if (pic == nullptr || length == 0U || width == 0U)
+  {
+    return;
+  }
+
+  address_set(x, y, static_cast<uint16_t>(x + length - 1U), static_cast<uint16_t>(y + width - 1U));
+
+  size_t used = 0U;
+  size_t k    = 0U;
+  for (uint16_t i = 0; i < length; ++i)
+  {
+    for (uint16_t j = 0; j < width; ++j)
+    {
+      _buf[used++] = pic[k * 2U];
+      _buf[used++] = pic[k * 2U + 1U];
+      k++;
+      if (used >= BUF_SIZE)
+      {
+        (void)write_data(_buf, used);
+        used = 0U;
+      }
+    }
+  }
+  if (used > 0U)
+  {
+    (void)write_data(_buf, used);
+  }
+}
+
+
+/* ==================== 初始化 ==================== */
+
+/**
+ * @brief LCD 初始化（复位、背光、寄存器配置）
+ */
+Status Lcd::init()
+{
+  if (hspi1.Instance == nullptr)
+  {
+    return Status::NOT_INIT;
+  }
+  _inited = false;
+
+  // 片选空闲拉高、DC 拉高（MX_GPIO_Init 里 LCD_CS 初始是低电平）
+  HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
+
+  // 复位：低 10 ms → 高 10 ms；打开背光
+  HAL_GPIO_WritePin(LCD_RES_GPIO_Port, LCD_RES_Pin, GPIO_PIN_RESET);
+  bsp_dwt.delay_ms(10.0);
+  HAL_GPIO_WritePin(LCD_RES_GPIO_Port, LCD_RES_Pin, GPIO_PIN_SET);
+  bsp_dwt.delay_ms(10.0);
+  HAL_GPIO_WritePin(LCD_BLK_GPIO_Port, LCD_BLK_Pin, GPIO_PIN_SET);
+  bsp_dwt.delay_ms(10.0);
+
+  Status st = Status::OK;
+  auto   send = [&](uint8_t cmd, const uint8_t *params, size_t len) {
+    if (st == Status::OK)
+    {
+      st = write_command_params(cmd, params, len);
+    }
+  };
+
+  // ************* Start Initial Sequence **********//
+  send(0x11, nullptr, 0U); // Sleep out
+  bsp_dwt.delay_ms(120.0);
+
+  const uint8_t madctl = (k_use_horizontal == 0)   ? 0x00U
+                         : (k_use_horizontal == 1) ? 0xC0U
+                         : (k_use_horizontal == 2) ? 0x70U
+                                                   : 0xA0U;
+  send(0x36, &madctl, 1U);
+
+  const uint8_t pixfmt = 0x05U; // 16 bit/pixel（RGB565）
+  send(0x3A, &pixfmt, 1U);
+
+  const uint8_t b2[] = {0x0CU, 0x0CU, 0x00U, 0x33U, 0x33U};
+  send(0xB2, b2, sizeof(b2));
+
+  const uint8_t b7 = 0x35U;
+  send(0xB7, &b7, 1U);
+
+  const uint8_t bb = 0x32U; // Vcom=1.35V
+  send(0xBB, &bb, 1U);
+
+  const uint8_t c2 = 0x01U;
+  send(0xC2, &c2, 1U);
+
+  const uint8_t c3 = 0x15U; // GVDD=4.8V
+  send(0xC3, &c3, 1U);
+
+  const uint8_t c4 = 0x20U; // VDV, 0x20:0v
+  send(0xC4, &c4, 1U);
+
+  const uint8_t c6 = 0x0FU; // 0x0F:60Hz
+  send(0xC6, &c6, 1U);
+
+  const uint8_t d0[] = {0xA4U, 0xA1U};
+  send(0xD0, d0, sizeof(d0));
+
+  const uint8_t e0[] = {0xD0U, 0x08U, 0x0EU, 0x09U, 0x09U, 0x05U, 0x31U,
+                        0x33U, 0x48U, 0x17U, 0x14U, 0x15U, 0x31U, 0x34U};
+  send(0xE0, e0, sizeof(e0));
+
+  const uint8_t e1[] = {0xD0U, 0x08U, 0x0EU, 0x09U, 0x09U, 0x15U, 0x31U,
+                        0x33U, 0x48U, 0x17U, 0x14U, 0x15U, 0x31U, 0x34U};
+  send(0xE1, e1, sizeof(e1));
+
+  send(0x21, nullptr, 0U); // 反显打开
+  send(0x29, nullptr, 0U); // Display on
+  bsp_dwt.delay_ms(20.0);
+
+  if (st != Status::OK)
+  {
+    return st;
+  }
+  _inited = true;
+  return Status::OK;
+}
+
+/* ==================== */
