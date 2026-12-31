@@ -28,7 +28,8 @@
  */
 
 #include "board_cfg.hpp"
-#include "module/lcd.hpp"                 // Lcd 定义（手写模块）
+#include "adc.h"                          // hadc1（五向键 ADC：PA5/ADC1_INP19）
+#include "device/screen/dm_lcd.hpp"       // DmLcd 定义（ICBSP 设备）
 #include "service/system/fault_record.hpp" // ICBSP_CHECK
 
 #include "FreeRTOS.h" // IWYU pragma: keep (configASSERT)
@@ -45,9 +46,18 @@ DeviceKeyT<decltype(bsp_exti_KEY)> key(bsp_exti_KEY, {.active_low = true, .debou
 DeviceBuzzer buzzer(bsp_pwm_tim12_ch2);
 // </ICBSP-GEN devices 0d1a84e3>
 
-/// lcd：ST7789 240×280 SPI LCD（手写模块，挂 SPI1；SPI1 由 CubeMX 配成 TX-only + TX DMA）
-/// 和 BspUart DMA 实例一样手动放 .dma_buffer：Lcd::_buf 是刷屏发送缓冲，放 AXI SRAM 后 BspSpi 可零拷贝直接 DMA。
-ICBSP_DMA_BUFFER(lcd) Lcd lcd(bsp_spi1);
+/// lcd：DM-MC02 ST7789 240×280 LCD + 五向键 ADC
+/// - LCD：SPI1 TX-only + SPI1_TX DMA（PB3 SCK / PD7 MOSI / PE15 CS / PD10 DC / PB11 RES / PB10 BLK）
+/// - 五向键：PA5 = ADC1_INP19（12-bit；init() 会覆盖采样时间并校准）
+/// 和 BspUart DMA 实例一样手动放 .dma_buffer：DmLcd::_buf 是刷屏发送缓冲，放 AXI SRAM 后 BspSpi 可零拷贝直接 DMA。
+ICBSP_DMA_BUFFER(lcd) DmLcd lcd(bsp_spi1, {
+  .cs       = {LCD_CS_GPIO_Port, LCD_CS_Pin},
+  .dc       = {LCD_DC_GPIO_Port, LCD_DC_Pin},
+  .res      = {LCD_RES_GPIO_Port, LCD_RES_Pin},
+  .blk      = {LCD_BLK_GPIO_Port, LCD_BLK_Pin},
+  .rotation = DmLcd::Rotation::LANDSCAPE_CCW,
+  .hadc     = &hadc1,
+});
 /* ==================== */
 
 /* ==================== 设备 EXTI 处理函数（生成的设备用到 EXTI 时在这里生成；库的 HAL_GPIO_EXTI_Callback 按引脚交给 BspGpioExti） ==================== */

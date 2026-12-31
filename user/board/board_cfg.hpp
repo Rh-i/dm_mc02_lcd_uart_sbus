@@ -85,10 +85,9 @@
 #include "device/remote/device_r9ds.hpp"
 // </ICBSP-GEN includes 8a113e7f>
 
-// 手写模块（不在 integrate.py 生成区内）：ST7789 SPI LCD 驱动（挂在 SPI1，TX-only）
-// 这里只前置声明，避免 ICBSP 库的 .cpp（经 board_cfg.hpp / board_instances.hpp）依赖 user/module 的包含路径；
-// 需要调用 lcd 接口的 .cpp（board_cfg.cpp、lcd_test.cpp）自行 include "module/lcd.hpp"。
-class Lcd;
+// ICBSP 设备：DM-MC02 板载 ST7789 240×280 LCD + 五向键 ADC（device/screen/dm_lcd.hpp）。
+// 这里只前置声明，调用方（board_cfg.cpp、lcd_test.cpp）自行 include "device/screen/dm_lcd.hpp"。
+class DmLcd;
 
 /** @brief 板级初始化：各实例 init()，实现在 board_cfg.cpp */
 void board_init(void);
@@ -167,8 +166,8 @@ extern DeviceKeyT<decltype(bsp_exti_KEY)> key;
 extern DeviceBuzzer buzzer;
 // </ICBSP-GEN devices aef8611e>
 
-/// lcd：ST7789 240×280 SPI LCD（挂在 SPI1：PB3 SCK / PD7 MOSI / PE15 CS，手写模块，不占生成区）
-extern Lcd lcd;
+/// lcd：DM-MC02 ST7789 240×280 LCD + 五向键 ADC（SPI1 TX-only + DMA；PA5/ADC1_INP19）
+extern DmLcd lcd;
 
 /* ==================== */
 

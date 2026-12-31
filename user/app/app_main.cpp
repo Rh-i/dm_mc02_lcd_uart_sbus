@@ -102,8 +102,8 @@ extern "C" void app_init(void)
   //    （实现见 test/key_exti_test.cpp，用来验证 EXTI 边沿、消抖与长短按）。
   ICBSP_CHECK(xTaskCreate(key_exti_test_task, "key_test", 384, NULL, tskIDLE_PRIORITY + 3, NULL) == pdPASS);
 
-  //    lcd_test：初始化完成后的 LCD 自检画面（色条 / 图形 / 字符 / 计数），每 500 ms 刷新一次计数
-  //    （实现见 test/lcd_test.cpp；LCD 本身已在 board_init() 里 init()）。
+  //    lcd_test：DmLcd 设备测试页（PA5/ADC1_INP19 五向键 RAW/MIN/MAX + KEY 名称），每 100 ms 刷新
+  //    （实现见 test/lcd_test.cpp；LCD + ADC 在 lcd_test_task 里 init()）。
   ICBSP_CHECK(xTaskCreate(lcd_test_task, "lcd_test", 512, NULL, tskIDLE_PRIORITY + 3, NULL) == pdPASS);
 
   // 4. 放行：置运行位，放行所有在 wait_running() 上等待的任务。
