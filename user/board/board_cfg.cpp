@@ -45,8 +45,9 @@ DeviceKeyT<decltype(bsp_exti_KEY)> key(bsp_exti_KEY, {.active_low = true, .debou
 DeviceBuzzer buzzer(bsp_pwm_tim12_ch2);
 // </ICBSP-GEN devices 0d1a84e3>
 
-/// lcd：ST7789 240×280 SPI LCD（手写模块，挂 SPI1；SPI1 由 CubeMX 配成 TX-only）
-Lcd lcd;
+/// lcd：ST7789 240×280 SPI LCD（手写模块，挂 SPI1；SPI1 由 CubeMX 配成 TX-only + TX DMA）
+/// 和 BspUart DMA 实例一样手动放 .dma_buffer：Lcd::_buf 是刷屏发送缓冲，放 AXI SRAM 后 BspSpi 可零拷贝直接 DMA。
+ICBSP_DMA_BUFFER(lcd) Lcd lcd(bsp_spi1);
 /* ==================== */
 
 /* ==================== 设备 EXTI 处理函数（生成的设备用到 EXTI 时在这里生成；库的 HAL_GPIO_EXTI_Callback 按引脚交给 BspGpioExti） ==================== */
@@ -87,8 +88,12 @@ void board_init(void)
 
   // ③ 手写的设备（不由 integrate.py 生成的）写在这里，生成区之外：包装上面已 init 的外设。蜂鸣器只是包了一个 PWM 通道，没有额外 init()。
   //
-  //    LCD 不在这里 init()：board_init() 跑在调度器启动前，system_init() 建任务后 BASEPRI 会挡住
-  //    HAL 时基中断，HAL_SPI_Transmit 的超时会失效；改由 lcd_test_task 在调度器启动后调用 lcd.init()。
+  //    bsp_spi1 是 LCD 用的 SPI1 总线（TX-only + TX DMA）：BspSpi::init() 只建锁/信号量，不发起 HAL 传输，
+  //    放在调度器启动前没问题（和 bsp_spi2.init() 一样）。
+  ICBSP_CHECK(bsp_spi1.init() == Status::OK);
+  //
+  //    LCD 本身不在这里 init()：board_init() 跑在调度器启动前，system_init() 建任务后 BASEPRI 会挡住
+  //    HAL 时基中断，BspSpi 的超时会失效；改由 lcd_test_task 在调度器启动后调用 lcd.init()。
   //
   //    例如（示例，按实际设备打开）：
   //      ICBSP_CHECK(chassis_lf.init() == Status::OK);   // DjiMotor<DjiMotorType::M3508, ...>（CAN）

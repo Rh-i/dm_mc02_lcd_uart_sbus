@@ -147,6 +147,10 @@ inline BspGpioExti bsp_exti_KEY({.port = KEY_GPIO_Port, .pin = KEY_Pin});
 #define print_uart(...) bsp_uart1.printf(__VA_ARGS__)
 // </ICBSP-GEN peripherals 97d59e60>
 
+// 手写外设（不占生成区）：SPI1 给 ST7789 LCD 用，只发不收（CubeMX: 2LINES_TXONLY + SPI1_TX DMA）。
+// use_dma=true 时实例必须放 .dma_buffer（BspSpi 的发送弹跳缓冲要被 DMA 访问）。
+inline ICBSP_DMA_BUFFER(bsp_spi1) BspSpi bsp_spi1({.hspi = &hspi1, .use_dma = true, .dma_threshold = 16U, .tx_only = true});
+
 
 /* ==================== */
 /* ==================== 设备实例 ==================== */

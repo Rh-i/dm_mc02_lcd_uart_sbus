@@ -1,17 +1,23 @@
 #include "module/lcd.hpp"
 
 #include "module/lcd_font.hpp" // 字库数据（namespace lcd_font）
-#include "main.h"            // LCD_* 引脚宏
-#include "spi.h"             // hspi1（LCD 挂在 SPI1：PB3 SCK / PD7 MOSI / PE15 CS）
+#include "main.h"            // LCD_* 引脚宏（CS=PE15、DC=PD10、RES=PB11、BLK=PB10）
 #include "bsp/bsp_dwt.hpp"   // 复位 / Sleep Out 延时（ICBSP 的计时基准）
+#include "bsp/bsp_spi.hpp"   // BspSpi（TX-only：lock / transmit_locked / unlock）
 
 /* ==================== 编译期配置 ==================== */
 
-///< 0/1 = 竖屏，2/3 = 横屏（文件内静态配置；LCD 无构造参数，屏幕方向如需运行时切换可改 Config 传入）
-static constexpr int k_use_horizontal = 1;
-
-///< HAL_SPI_Transmit 超时（ms）：SPI1 34.375 MHz 下 1 KB 约 0.24 ms，100 ms 足够
+///< BspSpi 取锁 / 每段传输超时（ms）：SPI1 34.375 MHz 下 1 KB 约 0.24 ms，100 ms 足够
 static constexpr uint32_t k_spi_timeout_ms = 100U;
+
+///< 面板在 ST7789 240x320 GRAM 中的偏移（240x280 面板上下各空 20 行）：
+///< 竖屏加在行地址（y）上；横屏行列交换后加在列地址（x）上
+static constexpr uint16_t k_panel_offset = 20U;
+
+// 显示方向不在这里配置：统一由 lcd.hpp 的 Lcd::ROTATION 决定，
+// 好让 Lcd::WIDTH / Lcd::HEIGHT 与 MADCTL、address_set() 的偏移使用同一份配置。
+
+/* ==================== */
 
 
 /* ==================== 底层读写 ==================== */
@@ -19,31 +25,29 @@ static constexpr uint32_t k_spi_timeout_ms = 100U;
 /**
  * @brief 发送一个命令及其参数（一次片选内完成：命令阶段 DC=0，参数阶段 DC=1）
  *
- * @note SPI1 在 CubeMX 里是 2LINES_TXONLY，BspSpi 的传输接口只支持全双工，
- *       所以这里直接调 HAL_SPI_Transmit（与旧驱动一致）。
+ * @note 发送走 BspSpi 的 tx_only 接口（轮询 / DMA 按长度自动选）；CS、DC 由本类控制，
+ *       整个 CS 有效区间持有 BspSpi 总线锁。失败时也会拉高 DC/CS 并放锁。
  */
 Status Lcd::write_command_params(uint8_t cmd, const uint8_t *params, size_t len)
 {
-  if (hspi1.Instance == nullptr)
+  Status st = _spi.lock(k_spi_timeout_ms);
+  if (st != Status::OK)
   {
-    return Status::NOT_INIT;
+    return st;
   }
 
   HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_RESET);
-  HAL_StatusTypeDef hs = HAL_SPI_Transmit(&hspi1, &cmd, 1U, k_spi_timeout_ms);
-  if (hs == HAL_OK && params != nullptr && len > 0U)
+  st = _spi.transmit_locked(&cmd, 1U, k_spi_timeout_ms);
+  if (st == Status::OK && params != nullptr && len > 0U)
   {
     HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
-    hs = HAL_SPI_Transmit(&hspi1, params, static_cast<uint16_t>(len), k_spi_timeout_ms);
+    st = _spi.transmit_locked(params, len, k_spi_timeout_ms);
   }
   HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
   HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_SET);
-  if (hs == HAL_OK)
-  {
-    return Status::OK;
-  }
-  return (hs == HAL_TIMEOUT) ? Status::TIMEOUT : Status::IO_ERROR;
+  _spi.unlock();
+  return st;
 }
 
 /**
@@ -55,38 +59,38 @@ Status Lcd::write_data(const uint8_t *data, size_t len)
   {
     return Status::BAD_ARG;
   }
-  if (hspi1.Instance == nullptr)
+
+  Status st = _spi.lock(k_spi_timeout_ms);
+  if (st != Status::OK)
   {
-    return Status::NOT_INIT;
+    return st;
   }
 
   HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(LCD_DC_GPIO_Port, LCD_DC_Pin, GPIO_PIN_SET);
-  const HAL_StatusTypeDef hs = HAL_SPI_Transmit(&hspi1, data, static_cast<uint16_t>(len), k_spi_timeout_ms);
+  st = _spi.transmit_locked(data, len, k_spi_timeout_ms);
   HAL_GPIO_WritePin(LCD_CS_GPIO_Port, LCD_CS_Pin, GPIO_PIN_SET);
-  if (hs == HAL_OK)
-  {
-    return Status::OK;
-  }
-  return (hs == HAL_TIMEOUT) ? Status::TIMEOUT : Status::IO_ERROR;
+  _spi.unlock();
+  return st;
 }
 
 /**
- * @brief 设置显示区域地址范围（根据屏幕方向）
+ * @brief 设置显示区域地址范围（按 Lcd::IS_LANDSCAPE 处理行列交换与 20 像素偏移）
  */
 void Lcd::address_set(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2)
 {
   uint8_t params[4];
-  if (k_use_horizontal == 0 || k_use_horizontal == 1)
+  if (!IS_LANDSCAPE)
   {
+    // 竖屏：列地址（0x2A）对应面板 240 列，不加偏移；行地址（0x2B）对应 320 行，加 20 行偏移
     params[0] = static_cast<uint8_t>(x1 >> 8);
     params[1] = static_cast<uint8_t>(x1 & 0xFFU);
     params[2] = static_cast<uint8_t>(x2 >> 8);
     params[3] = static_cast<uint8_t>(x2 & 0xFFU);
     (void)write_command_params(0x2A, params, 4U); // 列地址设置
 
-    const uint16_t ya = static_cast<uint16_t>(y1 + 20U);
-    const uint16_t yb = static_cast<uint16_t>(y2 + 20U);
+    const uint16_t ya = static_cast<uint16_t>(y1 + k_panel_offset);
+    const uint16_t yb = static_cast<uint16_t>(y2 + k_panel_offset);
     params[0] = static_cast<uint8_t>(ya >> 8);
     params[1] = static_cast<uint8_t>(ya & 0xFFU);
     params[2] = static_cast<uint8_t>(yb >> 8);
@@ -95,8 +99,9 @@ void Lcd::address_set(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2)
   }
   else
   {
-    const uint16_t xa = static_cast<uint16_t>(x1 + 20U);
-    const uint16_t xb = static_cast<uint16_t>(x2 + 20U);
+    // 横屏：MV=1 后列地址（0x2A）对应面板 320 行，加 20 行偏移；行地址（0x2B）对应 240 列，不加偏移
+    const uint16_t xa = static_cast<uint16_t>(x1 + k_panel_offset);
+    const uint16_t xb = static_cast<uint16_t>(x2 + k_panel_offset);
     params[0] = static_cast<uint8_t>(xa >> 8);
     params[1] = static_cast<uint8_t>(xa & 0xFFU);
     params[2] = static_cast<uint8_t>(xb >> 8);
@@ -111,6 +116,8 @@ void Lcd::address_set(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2)
   }
   (void)write_command_params(0x2C, nullptr, 0U); // 储存器写
 }
+
+/* ==================== */
 
 
 /* ==================== 绘图 ==================== */
@@ -260,6 +267,8 @@ void Lcd::draw_circle(uint16_t x0, uint16_t y0, uint8_t r, Color color)
     }
   }
 }
+
+/* ==================== */
 
 
 /* ==================== 字符与字符串 ==================== */
@@ -536,6 +545,8 @@ void Lcd::show_picture(uint16_t x, uint16_t y, uint16_t length, uint16_t width, 
   }
 }
 
+/* ==================== */
+
 
 /* ==================== 初始化 ==================== */
 
@@ -544,7 +555,7 @@ void Lcd::show_picture(uint16_t x, uint16_t y, uint16_t length, uint16_t width, 
  */
 Status Lcd::init()
 {
-  if (hspi1.Instance == nullptr)
+  if (!_spi.is_initialized() || _spi.get_handle() == nullptr || _spi.get_handle()->Instance == nullptr)
   {
     return Status::NOT_INIT;
   }
@@ -574,10 +585,16 @@ Status Lcd::init()
   send(0x11, nullptr, 0U); // Sleep out
   bsp_dwt.delay_ms(120.0);
 
-  const uint8_t madctl = (k_use_horizontal == 0)   ? 0x00U
-                         : (k_use_horizontal == 1) ? 0xC0U
-                         : (k_use_horizontal == 2) ? 0x70U
-                                                   : 0xA0U;
+  // 显示方向：MADCTL 位序 MY(0x80) | MX(0x40) | MV(0x20) | ML(0x10) | RGB(0x08) | MH(0x04)；
+  // ML/MH 保持 0（刷新方向），RGB=0（RGB 顺序）。方向定义见 lcd.hpp 的 Lcd::Rotation。
+  uint8_t madctl = 0x00U;
+  switch (ROTATION)
+  {
+    case Rotation::PORTRAIT:      madctl = 0xC0U; break; // MY|MX：竖屏正放（改动前的方向）
+    case Rotation::LANDSCAPE_CCW: madctl = 0x60U; break; // MX|MV：画面逆时针转 90°
+    case Rotation::PORTRAIT_180:  madctl = 0x00U; break; // 竖屏倒置（与 PORTRAIT 相差 180°）
+    case Rotation::LANDSCAPE_CW:  madctl = 0xA0U; break; // MY|MV：画面顺时针转 90°
+  }
   send(0x36, &madctl, 1U);
 
   const uint8_t pixfmt = 0x05U; // 16 bit/pixel（RGB565）

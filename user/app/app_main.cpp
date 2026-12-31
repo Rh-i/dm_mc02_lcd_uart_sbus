@@ -85,7 +85,7 @@ extern "C" void app_init(void)
   board_init();
 
   //    sys_task 的维护耗时：库只计数（全局 sys_task_stats），要打印就在这里接回调；不要可以删掉这一行
-  system_set_report_hook(sys_report, 5000U);
+  // system_set_report_hook(sys_report, 5000U);
 
   // 3. 业务任务（可选）：示例任务不自动创建，需要时在这里加，例如：
   //      ICBSP_CHECK(xTaskCreate(heartbeat_task, "heartbeat", 256, NULL,

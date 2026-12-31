@@ -76,7 +76,8 @@
   X(bsp_uart9) \
   X(bsp_uart10)
 #define ICBSP_SPI_INSTANCES(X) \
-  X(bsp_spi2)
+  X(bsp_spi2) \
+  X(bsp_spi1)
 #define ICBSP_EXTI_INSTANCES(X) \
   X(bsp_exti_KEY)
 // </ICBSP-GEN instances 21ab5ffb>

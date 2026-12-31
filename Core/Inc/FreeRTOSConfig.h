@@ -183,6 +183,19 @@ standard names. */
 
 /* USER CODE BEGIN Defines */
 /* Section where parameter definitions can be added (for instance, to override default ones in FreeRTOS.h) */
+/* CPU 占用率统计（ulTaskGetRunTimeCounter / IdleRunTimeCounter）：用 bsp_dwt 的 64 位 CPU 周期轴做时基
+ * （user/board/rtos_run_time.cpp 里转成 C 接口；64 位无回绕，bsp_dwt.init() 在调度器启动前已初始化）。 */
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint64_t icbsp_rtos_run_time_counter(void);
+#ifdef __cplusplus
+}
+#endif
+#define configGENERATE_RUN_TIME_STATS                 1
+#define configRUN_TIME_COUNTER_TYPE                   uint64_t
+#define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS()      ((void)0)
+#define portGET_RUN_TIME_COUNTER_VALUE()              icbsp_rtos_run_time_counter()
 /* USER CODE END Defines */
 
 #endif /* FREERTOS_CONFIG_H */

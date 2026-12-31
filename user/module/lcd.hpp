@@ -1,23 +1,25 @@
 /**
  * @file lcd.hpp
  * @author Rh
- * @brief ST7789/ILI9341 类 240×280 SPI LCD 驱动 —— 纯 C++ 类（底层走 CubeMX 的 hspi1）
- * @version 0.2
- * @date 2026-12-30
+ * @brief ST7789/ILI9341 类 240×280 SPI LCD 驱动 —— 纯 C++ 类（底层走 BspSpi 的 TX-only 接口）
+ * @version 0.3
+ * @date 2026-12-31
  *
  * @copyright Copyright (c) 2026
  *
  * @details 移植自 ICBSP 旧历史里的 User/Device/lcd.{hpp,cpp}（2026-08-13，原作者 Rh）。
  *          按《DM-MC-Board02 使用说明书》第 14 节 LCD 扩展接口，本板 LCD 挂在 SPI1（TX-only）上：
  *            SCK=PB3、MOSI=PD7、CS=PE15、DC=PD10、RES=PB11、BLK=PB10（MISO=PB4 未用）。
- *          SPI1 由 CubeMX 配成 2LINES_TXONLY、34.375 MHz；BspSpi 的传输接口只支持全双工，
- *          所以这里不包 BspSpi，直接用 HAL_SPI_Transmit（旧驱动也是这么写的）。
+ *          SPI1 由 CubeMX 配成 2LINES_TXONLY、34.375 MHz（+ SPI1_TX DMA + SPI1 中断）；发送走 BspSpi 的
+ *          tx_only 接口（lock / transmit_locked / unlock），CS、DC 仍由本类控制。
  *
  * @note 实例化与初始化
  *
- *       // board_cfg.cpp 全局实例化
- *       Lcd lcd;
- *       // 在任务上下文（调度器启动后）调用；此时 HAL_GetTick 才走，HAL_SPI_Transmit 的超时有效
+ *       // board_cfg.hpp / board_cfg.cpp：全局实例，绑定 SPI1 总线
+ *       inline ICBSP_DMA_BUFFER(bsp_spi1) BspSpi bsp_spi1({.hspi = &hspi1, .use_dma = true, .tx_only = true});
+ *       ICBSP_DMA_BUFFER(lcd) Lcd lcd(bsp_spi1); // 对象放 .dma_buffer，_buf 才能被 DMA 零拷贝直接读
+ *       // board_init() 里先 ICBSP_CHECK(bsp_spi1.init() == Status::OK);
+ *       // 在任务上下文（调度器启动后）调用；此时 HAL_GetTick 才走，BspSpi 的超时有效
  *       if (lcd.init() != Status::OK) { ... }  // 处理失败
  *
  * @note 使用示例：
@@ -25,9 +27,10 @@
  *   lcd.fill(0, 0, Lcd::WIDTH, Lcd::HEIGHT, Lcd::BLACK);
  *   lcd.show_string(88, 10, "TASK_1", Lcd::WHITE, Lcd::BLACK, 24, 0);
  *
- * @note 本类不做总线加锁：约定只在 lcd_test_task（或后续统一的显示任务）里调用；
- *       若以后 SPI1 上再挂别的设备，需要自己加一个互斥量把两端都包起来。
- * @note 显示方向由 lcd.cpp 的 k_use_horizontal 决定（0/1 竖屏，2/3 横屏），改动后需重新编译。
+ * @note 总线互斥由 BspSpi 的 lock/unlock 负责；但本类对同一任务不可重入，也约定只在显示任务里调用，
+ *       不能在中断里调用。若以后 SPI1 上再挂别的设备，共用同一个 BspSpi 实例即可。
+ * @note 显示方向由 Lcd::ROTATION（本头文件）编译期选定，同时决定 WIDTH/HEIGHT、MADCTL 与行列偏移；
+ *       当前为 LANDSCAPE_CCW（画面相对竖屏逆时针转 90°，逻辑分辨率 280x240），改动后需重新编译。
  */
 
 #ifndef __LCD_HPP__
@@ -39,14 +42,42 @@
 #include "service/system/status_code.hpp"
 
 
+class BspSpi; ///< 本类只持有引用；定义在 bsp/bsp_spi.hpp
+
+
 /**
- * @brief LCD 驱动类（ST7789/ILI9341 类 240x280 竖屏，硬件 SPI）
+ * @brief LCD 驱动类（ST7789/ILI9341 类 240x280 面板，硬件 SPI；逻辑分辨率由 ROTATION 决定）
  */
 class Lcd
 {
 public:
-  static constexpr uint16_t WIDTH  = 240U; ///< 屏幕宽度（像素，竖屏）
-  static constexpr uint16_t HEIGHT = 280U; ///< 屏幕高度（像素，竖屏）
+  /**
+   * @brief 显示方向：画面相对“竖屏正放”（PORTRAIT）的旋转方向
+   *
+   * @note 每项对应 ST7789 MADCTL（0x36）与面板在 240x320 GRAM 中的 20 像素偏移：
+   *       - PORTRAIT      : MADCTL=0xC0（MY|MX），240x280，x 偏移 0、y 偏移 20（改动前的竖屏方向）
+   *       - LANDSCAPE_CCW : MADCTL=0x60（MX|MV），280x240，x 偏移 20、y 偏移 0（画面逆时针转 90°）
+   *       - PORTRAIT_180  : MADCTL=0x00，240x280，x 偏移 0、y 偏移 20（画面转 180°）
+   *       - LANDSCAPE_CW  : MADCTL=0xA0（MY|MV），280x240，x 偏移 20、y 偏移 0（画面顺时针转 90°）
+   *       偏移由 address_set() 自动加上；改方向只需改 ROTATION 后重新编译。
+   */
+  enum class Rotation : uint8_t
+  {
+    PORTRAIT      = 0, ///< 竖屏：画面正放（与改动前一致）
+    LANDSCAPE_CCW = 1, ///< 横屏：画面逆时针旋转 90°
+    PORTRAIT_180  = 2, ///< 竖屏：画面旋转 180°
+    LANDSCAPE_CW  = 3, ///< 横屏：画面顺时针旋转 90°
+  };
+
+  ///< 当前显示方向（编译期配置；lcd_test 的布局按横屏 280x240 设计）
+  static constexpr Rotation ROTATION = Rotation::LANDSCAPE_CCW;
+
+  ///< 是否横屏（与 MADCTL 的 MV 位一致，决定 WIDTH/HEIGHT）
+  static constexpr bool IS_LANDSCAPE =
+      (ROTATION == Rotation::LANDSCAPE_CCW) || (ROTATION == Rotation::LANDSCAPE_CW);
+
+  static constexpr uint16_t WIDTH  = IS_LANDSCAPE ? 280U : 240U; ///< 当前方向下逻辑宽度（像素）
+  static constexpr uint16_t HEIGHT = IS_LANDSCAPE ? 240U : 280U; ///< 当前方向下逻辑高度（像素）
 
   /** 常用颜色（RGB565） */
   enum class Color : uint16_t
@@ -103,9 +134,13 @@ public:
   static constexpr Color LBBLUE     = Color::LBBLUE;
 
   /**
-   * @brief 默认构造（不初始化 LCD；全局实例放在 board_cfg.cpp，board_cfg.hpp 里 extern）
+   * @brief 构造：绑定 LCD 所在的 SPI 总线（不拥有总线，总线需先 init()）
+   * @param spi 已配置为 tx_only 的 BspSpi（本板为 board_cfg.hpp 里的 bsp_spi1）
+   * @note 全局实例放在 board_cfg.cpp，board_cfg.hpp 里 extern；只做赋值，不访问硬件。
    */
-  Lcd() = default;
+  explicit Lcd(BspSpi &spi) : _spi(spi)
+  {
+  }
 
   // 只做单实例使用，禁止拷贝
   Lcd(const Lcd &)            = delete;
@@ -113,9 +148,9 @@ public:
 
   /**
    * @brief LCD 初始化（复位、背光、寄存器配置）
-   * @return OK=初始化完成；NOT_INIT=hspi1 还没初始化（MX_SPI1_Init() 没跑）；其他=SPI 传输失败
+   * @return OK=初始化完成；NOT_INIT=BspSpi 或 SPI1 句柄还没初始化；其他=SPI 传输失败
    * @note 应在调度器启动后的任务里调用（不要在 board_init() 里调用：调度器启动前 BASEPRI 会挡住
-   *       HAL 时基中断，HAL_GetTick() 不递增，HAL_SPI_Transmit 的 100 ms 超时不会生效）。
+   *       HAL 时基中断，HAL_GetTick() 不递增，BspSpi 的 100 ms 超时不会生效）。
    *       可重复调用；失败时 _inited 保持 false。
    */
   Status init();
@@ -259,13 +294,12 @@ public:
   void show_picture(uint16_t x, uint16_t y, uint16_t length, uint16_t width, const uint8_t pic[]);
 
 private:
-  /* ==================== */
   /* ==================== 私有实现 ==================== */
 
-  /** @brief 发送一个命令及其参数（命令阶段 DC=0，参数阶段 DC=1；一次片选内完成，内部用 hspi1） */
+  /** @brief 发送一个命令及其参数（命令阶段 DC=0，参数阶段 DC=1；一次片选内完成，内部经 _spi） */
   Status write_command_params(uint8_t cmd, const uint8_t *params, size_t len);
 
-  /** @brief 发送一段像素 / 数据（DC=1；一次片选内完成，内部用 hspi1） */
+  /** @brief 发送一段像素 / 数据（DC=1；一次片选内完成，内部经 _spi） */
   Status write_data(const uint8_t *data, size_t len);
 
   /** @brief 设置显示区域地址范围（根据屏幕方向） */
@@ -280,7 +314,10 @@ private:
   static constexpr size_t BUF_SIZE = 1024U; ///< 像素发送缓冲（一次 512 个 RGB565 像素）
 
   bool    _inited = false;      ///< init() 是否成功过
-  uint8_t _buf[BUF_SIZE] = {};  ///< 批量发送缓冲（fill / show_char / show_picture 用，避免逐像素 HAL 调用）
+  uint8_t _buf[BUF_SIZE] = {};  ///< 批量发送缓冲（fill / show_char / show_picture 用；Lcd 实例应放 .dma_buffer 以零拷贝 DMA）
+  BspSpi &_spi;                 ///< 绑定的 SPI 总线（tx_only，SPI1）
+
+  /* ==================== */
 };
 
 #endif // __LCD_HPP__
